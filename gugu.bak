@@ -1,0 +1,167 @@
+#include <Arduino.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+#define SERVO_PIN    33
+#define POT_PIN      34
+#define BUTTON_PIN   12
+
+// PWM setup
+#define PWM_FREQ       50
+#define PWM_CHANNEL     0
+#define PWM_RESOLUTION 16
+
+// LCD setup
+LiquidCrystal_I2C lcd(0x27, 16, 2); // 16x2 LCD
+
+Preferences prefs;
+
+// Calibration values
+int centerPWM = 4915;
+int leftPWM = 3276;
+int rightPWM = 6553;
+int calibrationStep = 0;
+bool inCalibration = true;
+
+// Button debounce
+unsigned long lastDebounceTime = 0;
+bool lastButtonState = HIGH;
+
+// Playback
+int playbackIndex = 0;
+int playbackPWMs[3];
+
+void attachServo() {
+  ledcSetup(PWM_CHANNEL, PWM_FREQ, PWM_RESOLUTION);
+  ledcAttachPin(SERVO_PIN, PWM_CHANNEL);
+}
+
+void detachServo() {
+  ledcDetachPin(SERVO_PIN);
+}
+
+void writeServoPWM(int pwm) {
+  ledcWrite(PWM_CHANNEL, pwm);
+}
+
+void saveCalibration() {
+  prefs.begin("servoCal", false);
+  prefs.putInt("center", centerPWM);
+  prefs.putInt("left", leftPWM);
+  prefs.putInt("right", rightPWM);
+  prefs.end();
+}
+
+void loadCalibration() {
+  prefs.begin("servoCal", true);
+  centerPWM = prefs.getInt("center", 4915);
+  leftPWM = prefs.getInt("left", 3276);
+  rightPWM = prefs.getInt("right", 6553);
+  prefs.end();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  analogReadResolution(12); // 0–4095
+
+  Wire.begin(27, 26);  // SDA = 27, SCL = 26
+  lcd.init();
+  lcd.backlight();
+
+  detachServo();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Calib Mode");
+  lcd.setCursor(0, 1);
+  lcd.print("Set Center");
+
+  loadCalibration();
+}
+
+void loop() {
+  static bool buttonPressed = false;
+
+  int potVal = analogRead(POT_PIN);
+  int angle = map(potVal, 0, 4095, 0, 180);
+  int pwmVal = map(angle, 0, 180, 2048, 8192);
+
+  // Show angle on LCD
+  lcd.setCursor(0, 0);
+  lcd.print("Angle: ");
+  lcd.print(angle);
+  lcd.print("   "); // clear leftover digits
+
+  bool currentButton = digitalRead(BUTTON_PIN);
+
+  // Detect rising edge
+  if (lastButtonState == HIGH && currentButton == LOW && millis() - lastDebounceTime > 300) {
+    lastDebounceTime = millis();
+    buttonPressed = true;
+  }
+  lastButtonState = currentButton;
+
+  if (inCalibration) {
+    if (buttonPressed) {
+      buttonPressed = false;
+      switch (calibrationStep) {
+        case 0:
+          centerPWM = pwmVal;
+          lcd.setCursor(0, 1);
+          lcd.print("Center saved   ");
+          delay(1000);
+          lcd.setCursor(0, 1);
+          lcd.print("Set Left       ");
+          break;
+        case 1:
+          leftPWM = pwmVal;
+          lcd.setCursor(0, 1);
+          lcd.print("Left saved     ");
+          delay(1000);
+          lcd.setCursor(0, 1);
+          lcd.print("Set Right      ");
+          break;
+        case 2:
+          rightPWM = pwmVal;
+          lcd.setCursor(0, 1);
+          lcd.print("Right saved    ");
+          saveCalibration();
+          delay(1000);
+          attachServo();
+          inCalibration = false;
+
+          // Setup playback array
+          playbackPWMs[0] = centerPWM;
+          playbackPWMs[1] = leftPWM;
+          playbackPWMs[2] = rightPWM;
+
+          lcd.clear();
+          lcd.setCursor(0, 0);
+          lcd.print("Playback Mode");
+          lcd.setCursor(0, 1);
+          lcd.print("Press to move");
+          break;
+      }
+      calibrationStep++;
+    }
+  } else {
+    if (buttonPressed) {
+      buttonPressed = false;
+
+      int pwmTarget = playbackPWMs[playbackIndex % 3];
+      writeServoPWM(pwmTarget);
+
+      lcd.setCursor(0, 1);
+      lcd.print("Moving to ");
+      if (playbackIndex % 3 == 0) lcd.print("Center   ");
+      else if (playbackIndex % 3 == 1) lcd.print("Left     ");
+      else lcd.print("Right    ");
+
+      playbackIndex++;
+      delay(500);  // wait between jumps
+    }
+  }
+
+  delay(100); // refresh rate
+}
